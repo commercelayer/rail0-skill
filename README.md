@@ -73,6 +73,13 @@ See [`references/lifecycle.md`](skills/rail0-payments/references/lifecycle.md) f
 > Waiting for the chain is built into the CLI (`-w` on every lifecycle command, and
 > `rail0 payments wait`), so the skill needs nothing bundled to run.
 
+## Branches
+
+Pull requests target `release/milestone`, which collects the next changes. One pull
+request `release/milestone` -> `main` brings them in: it needs an approving review and
+is merged with a merge commit, keeping `release/milestone`. The skill is not published as
+a package: what is on `main` is what agents install.
+
 ## Security
 
 Private keys stay local. The CLI signs locally and sends only **signatures and
