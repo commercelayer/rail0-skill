@@ -1,0 +1,532 @@
+#!/usr/bin/env bash
+# bin/release-prepare — version and release pull request of the rail0 skill.
+#
+# Releasing is three steps, and this is the first:
+#   1. bin/release-prepare, on release/milestone: computes the next version (semver)
+#      from the pull requests merged into the milestone, commits it on the milestone
+#      ("chore(release): vX.Y.Z"), and opens (or refreshes) the ONE pull request
+#      release/milestone -> main with the changes and the release notes in its body, below
+#      a summary written by its author (kept on every run; required);
+#   2. a reviewer who neither opened it nor wrote any of its changes approves it, then it
+#      is merged WITH A MERGE COMMIT (edit the notes in its body if needed; keep
+#      release/milestone: do not press "Delete branch");
+#   3. .github/workflows/release.yml, on that push to main, tags the merge commit vX.Y.Z,
+#      creates the GitHub release from the notes and posts to Slack.
+#
+# Nothing is published to a registry and nothing is deployed: agents install the skill
+# from main, so the merge is what reaches them, and the tag marks which version that is.
+#
+#   bin/release-prepare                   # version computed from the merged PR titles
+#   bin/release-prepare minor             # by hand: patch, minor, major or an explicit X.Y.Z
+#   bin/release-prepare 1.0.0 --dry-run   # print what it would do, change nothing
+#   bin/release-prepare --summary=FILE    # the summary of a release pull request not opened yet
+#
+# The skill has no release/staging branch, so the staging mode below never runs here.
+set -euo pipefail
+
+SERVICE_LABEL="rail0 skill"
+REPO_SLUG="commercelayer/rail0-skill"
+
+# Where the version lives. The release workflow reads VERSION, else package.json.
+VERSION_FILES="VERSION"
+read_version() { [ -f VERSION ] && tr -d ' \n' <VERSION || true; }
+write_version() { printf '%s\n' "$2" >VERSION; } # OLD NEW
+
+# Release notes: one "regex :: note" per line. A note is listed, with the pull requests
+# that triggered it, when a file changed by one of them matches the regex (extended regex
+# on the repo-relative path).
+DEPLOY_HINTS='^skills/[^/]+/SKILL\.md$ :: The skill itself changed: agents pick it up from main on their next install or update.
+^skills/[^/]+/references/ :: Reference pages changed: check they still match the commands of the latest CLI release.
+^skills/[^/]+/evals/ :: Evals changed: run them against the skill before the merge.'
+
+# ---------------------------------------------------------------------------
+# Everything below is the part shared by rail0-gateway, rail0-indexer and rail0-admin,
+# with the wording of the release pull request adapted to a repo that deploys nothing.
+# ---------------------------------------------------------------------------
+
+# Written for the bash 3.2 macOS ships as /bin/bash as well as for Linux: no associative
+# arrays, no mapfile, no ${var,,}.
+
+cd "$(dirname "$0")/.."
+
+if [ -t 2 ]; then red=$'\033[31m' yellow=$'\033[33m' reset=$'\033[0m'; else red="" yellow="" reset=""; fi
+die()  { printf '%serror:%s %s\n' "$red" "$reset" "$*" >&2; exit 1; }
+warn() { printf '%swarning:%s %s\n' "$yellow" "$reset" "$*" >&2; }
+info() { printf '==> %s\n' "$*"; }
+
+usage() {
+  cat <<EOF
+Usage: bin/release-prepare [X.Y.Z|patch|minor|major] [--summary=FILE] [--dry-run]
+
+Run on release/milestone, pushed and up to date. Sets the next version on the milestone ("chore(release): vX.Y.Z", pushed), then
+opens the pull request release/milestone -> main, or refreshes the open one: its title
+and its body (the pull requests merged into the milestone, and the deploy notes found
+from the files they changed). Merging it, once approved by a reviewer who neither opened it nor wrote any of
+its changes, is the release:
+.github/workflows/release.yml tags the merge commit vX.Y.Z, creates the GitHub release
+and posts to Slack. Nothing is published or deployed.
+
+  (no argument)     the version is computed from the pull requests merged since the
+                    latest v* tag: a breaking change ("!" after the type in the title,
+                    or "BREAKING CHANGE:" in the description) -> major, a "feat" title
+                    -> minor, anything else -> patch.
+  patch|minor|major bump the latest tag by hand, overriding the computed bump
+  X.Y.Z             the version by hand (greater than the latest tag). Required for the
+                    first release, when no v* tag exists yet.
+  --summary=FILE    the summary that opens the description: a few lines, written by
+                    you, saying what the release brings (what is new, what does not
+                    change). Needed to OPEN the pull request; on an open one it replaces
+                    the summary there.
+  --dry-run         print the version, the title and the body, change nothing
+
+The pull request must say what it releases in its author's words: a summary at the top of
+its description, above the block this script writes between <!-- release:start --> and
+<!-- release:end -->. Every run keeps it and rewrites only the block. Without one (an
+empty top, only a comment, or a placeholder) a real run refuses before it commits, pushes
+or edits anything; --dry-run warns and prints what the release contains, which is what to
+write it from.
+
+Re-run it after every merge into the milestone: it recomputes the version and the notes.
+
+Run on release/staging, it prepares a STAGING image instead, and nothing else: it computes
+the version the same way (from the pull requests merged into release/staging or into the
+milestone since the latest vX.Y.Z tag), refuses commits pushed without a pull request and
+a tip whose checks are not green, then tags the tip vX.Y.Z-stg.N (N the first free
+number) and pushes the tag. CircleCI tests it and builds the image pre-release-<tag>. No
+version commit, no pull request, no GitHub release; --summary does not apply.
+EOF
+}
+
+semver_valid() { printf '%s' "$1" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; }
+semver_gt() { # A > B
+  local a1 a2 a3 b1 b2 b3
+  IFS=. read -r a1 a2 a3 <<<"$1"
+  IFS=. read -r b1 b2 b3 <<<"$2"
+  [ "$a1" -gt "$b1" ] && return 0; [ "$a1" -lt "$b1" ] && return 1
+  [ "$a2" -gt "$b2" ] && return 0; [ "$a2" -lt "$b2" ] && return 1
+  [ "$a3" -gt "$b3" ]
+}
+semver_bump() { # X.Y.Z patch|minor|major
+  local x y z
+  IFS=. read -r x y z <<<"$1"
+  case "$2" in
+    major) echo "$((x + 1)).0.0" ;;
+    minor) echo "${x}.$((y + 1)).0" ;;
+    patch) echo "${x}.${y}.$((z + 1))" ;;
+  esac
+}
+bump_rank() { case "$1" in major) echo 3 ;; minor) echo 2 ;; patch) echo 1 ;; *) echo 0 ;; esac; }
+# replace_in_file FILE FROM TO — literal replacement of the first occurrence; fails when
+# FROM is not there. awk rather than `sed -i`, whose flags differ between BSD and GNU sed.
+replace_in_file() {
+  local file="$1" from="$2" to="$3"
+  grep -qF -- "$from" "$file" || die "$file: '$from' not found"
+  awk -v from="$from" -v to="$to" '
+    !done && (i = index($0, from)) > 0 { $0 = substr($0, 1, i - 1) to substr($0, i + length(from)); done = 1 }
+    { print }
+  ' "$file" >"$file.release-prepare.tmp"
+  cat "$file.release-prepare.tmp" >"$file" # keeps the file's mode, unlike mv
+  rm -f "$file.release-prepare.tmp"
+}
+
+# --- arguments --------------------------------------------------------------------------
+target=""
+dry_run=0
+summary_file=""
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) dry_run=1 ;;
+    --summary=*) summary_file="${arg#--summary=}" ;;
+    -h|--help) usage; exit 0 ;;
+    patch|minor|major) target="$arg" ;;
+    *)
+      semver_valid "${arg#v}" || { usage >&2; die "unknown argument: $arg"; }
+      target="${arg#v}"
+      ;;
+  esac
+done
+
+# --- checks -----------------------------------------------------------------------------
+command -v git >/dev/null 2>&1 || die "git not found"
+command -v gh  >/dev/null 2>&1 || die "gh not found (https://cli.github.com)"
+gh auth status >/dev/null 2>&1 || die "gh is not signed in: run gh auth login"
+
+branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+# release/milestone is the milestone; release/staging gets a staging image tag instead
+# of a release.
+case "$branch" in
+  release/milestone) mode=release ;;
+  release/staging) mode=staging ;;
+  "") die "detached HEAD: check out release/milestone (a release) or release/staging (a staging image)" ;;
+  *) die "on $branch: run it on release/milestone (a release is release/milestone -> main) or on release/staging (a staging image)" ;;
+esac
+[ "$mode" = release ] || [ -z "$summary_file" ] || die "--summary is for the release pull request: release/staging has none"
+
+[ -z "$(git status --porcelain --untracked-files=no)" ] || die "uncommitted changes to tracked files: commit or discard them first"
+
+info "fetching origin"
+git fetch --quiet --tags origin main "$branch" || die "git fetch failed"
+[ "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$branch")" ] ||
+  die "$branch is not at origin/$branch: push or pull first (the release is what is on origin)"
+
+last_tag="$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+last_version="${last_tag#v}"
+
+# main must hold nothing but what this branch already has, and the true merges of it.
+#
+# The list below is "what origin/$branch has that origin/main lacks", and that is the
+# release only while main got the earlier ones as MERGE COMMITS: their second parent is
+# the milestone, so everything already released is reachable from main and drops out. A
+# release pull request merged with "Squash and merge" or "Rebase and merge" puts new
+# commits on main instead, the milestone's own stay unreachable from it, and the next run
+# would list every released pull request again, recompute the version from them and
+# repeat their deploy notes (and the version line would conflict). A commit pushed
+# straight to main has the same effect. Refused here, where it can still be repaired.
+# Staging is not merged into main, so the check does not apply to it.
+foreign=""
+[ "$mode" = staging ] ||
+for c in $(git rev-list "origin/main" --not "origin/$branch"); do
+  second="$(git rev-list --parents -n 1 "$c" | awk '{ print $3 }')"
+  if [ -n "$second" ] && git merge-base --is-ancestor "$second" "origin/$branch"; then
+    continue # a release merge of this branch
+  fi
+  foreign="$foreign
+    $(git show -s --format='%h %s' "$c")"
+done
+[ -z "$foreign" ] || die "origin/main has commits that are not merges of $branch:$foreign
+  The release pull request was squashed or rebased, or something was committed to main
+  directly, so what is already released would be listed again. Repair $branch first:
+  if it has nothing new, recreate it from origin/main; otherwise rebase its new commits
+  onto origin/main. Then run this again. Release pull requests are merged with
+  \"Create a merge commit\"."
+
+# What the milestone brings, oldest first, without the version commits of earlier runs.
+# On staging, every commit and not just the first-parent line: the milestone reaches it
+# through a pull request that merges the milestone, and the pull requests that matter are
+# the ones merged into the milestone before.
+if [ "$mode" = release ]; then walk="--first-parent"; else walk="--topo-order"; fi
+commits=""
+for c in $(git rev-list "$walk" --reverse "origin/main..origin/$branch"); do
+  case "$(git show -s --format=%s "$c")" in
+    "chore(release): v"*) continue ;;
+  esac
+  commits="$commits $c"
+done
+[ -n "$commits" ] || die "origin/$branch has nothing that origin/main lacks: nothing to release"
+
+# --- the pull requests merged into the milestone ----------------------------------------
+# The bases a pull request counts from: the milestone, and, on staging, release/staging
+# too. milestone/next is the milestone's name before the 2026-12-09 rename: GitHub keeps
+# it as the base of the pull requests merged before it, so it still counts (exact name).
+if [ "$mode" = release ]; then bases="release/milestone"; else bases="release/milestone release/staging"; fi
+prs=""
+direct=""
+for c in $commits; do
+  numbers="$(BASES="$bases" gh api "repos/$REPO_SLUG/commits/$c/pulls" \
+    --jq '(env.BASES | split(" ")) as $b | .[] | select(.merged_at != null) | .base.ref as $r | select(($b | index([$r])) != null or $r == "milestone/next") | .number' 2>/dev/null)" ||
+    numbers="" # a commit GitHub does not know answers with an error body on stdout
+  if [ -z "$numbers" ]; then
+    direct="$direct $c"
+    continue
+  fi
+  for n in $numbers; do
+    case " $prs " in *" $n "*) ;; *) prs="$prs $n" ;; esac
+  done
+done
+
+if [ "$mode" = staging ] && [ -n "$direct" ]; then
+  list=""
+  for c in $direct; do list="$list
+    $(git show -s --format='%h %s' "$c")"; done
+  die "origin/$branch has commits pushed without a pull request:$list
+  Everything enters release/staging through a pull request: revert them with one, then
+  bring the change back in with a pull request."
+fi
+
+changes=""
+first_title=""
+count=0
+hint_hits=""   # lines "hint-index<TAB>ref"
+sql_prs=""
+bump=""
+bump_why=""
+add_hits() { # REF FILES
+  local ref="$1" files="$2" i=0 line regex
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    i=$((i + 1))
+    regex="${line%% :: *}"
+    if printf '%s\n' "$files" | grep -Eq -- "$regex"; then
+      hint_hits="$hint_hits$i	$ref
+"
+    fi
+  done <<EOF
+$DEPLOY_HINTS
+EOF
+}
+classify() { # REF TITLE BODY
+  local ref="$1" title="$2" body="$3" level=patch why
+  if printf '%s' "$title" | grep -Eq '^[a-z]+(\([^)]*\))?!:' ||
+     printf '%s\n' "$body" | grep -Eq '^BREAKING[ -]CHANGE:'; then
+    level=major why="breaking"
+  elif printf '%s' "$title" | grep -Eq '^feat(\([^)]*\))?:'; then
+    level=minor why="feat"
+  else
+    why="patch"
+  fi
+  bump_why="$bump_why- $ref: $why
+"
+  if [ "$(bump_rank "$level")" -gt "$(bump_rank "$bump")" ]; then bump="$level"; fi
+}
+
+for n in $prs; do
+  info "reading #$n"
+  title="$(gh pr view "$n" --repo "$REPO_SLUG" --json title --jq .title)"
+  files="$(gh pr view "$n" --repo "$REPO_SLUG" --json files --jq '.files[].path')"
+  body="$(gh pr view "$n" --repo "$REPO_SLUG" --json body --jq .body)"
+  changes="$changes- $title (#$n)
+"
+  [ -n "$first_title" ] || first_title="$title"
+  count=$((count + 1))
+  add_hits "#$n" "$files"
+  classify "#$n" "$title" "$body"
+  if printf '%s\n' "$body" | grep -Eiq '```sql|ALTER TABLE|CREATE (UNIQUE )?INDEX|DROP (TABLE|INDEX|COLUMN)'; then
+    sql_prs="$sql_prs #$n"
+  fi
+done
+
+for c in $direct; do
+  short="$(git rev-parse --short "$c")"
+  subject="$(git show -s --format=%s "$c")"
+  files="$(git diff-tree --no-commit-id --name-only -r "$c")"
+  changes="$changes- $subject ($short, pushed without a pull request)
+"
+  [ -n "$first_title" ] || first_title="$subject"
+  count=$((count + 1))
+  add_hits "$short" "$files"
+  classify "$short" "$subject" "$(git show -s --format=%b "$c")"
+done
+
+# --- the version ------------------------------------------------------------------------
+case "$target" in
+  "")
+    [ -n "$last_version" ] || die "no v* tag yet: give the first version by hand, e.g. bin/release-prepare 1.0.0"
+    next="$(semver_bump "$last_version" "$bump")"
+    version_line="**${bump}**, computed from the pull requests merged since $last_tag (breaking -> major, \`feat\` -> minor, anything else -> patch):"$'\n\n'"$bump_why"
+    ;;
+  patch|minor|major)
+    [ -n "$last_version" ] || die "no v* tag yet: give the first version by hand, e.g. bin/release-prepare 1.0.0"
+    next="$(semver_bump "$last_version" "$target")"
+    version_line="**${target}**, chosen by hand (computed: ${bump:-none})."$'\n'
+    ;;
+  *)
+    next="$target"
+    if [ -n "$last_version" ]; then
+      semver_gt "$next" "$last_version" || die "$next is not greater than the latest tag $last_tag"
+      version_line="**$next**, chosen by hand (computed: ${bump:-none} from $last_tag)."$'\n'
+    else
+      version_line="**$next**, chosen by hand: the first release."$'\n'
+    fi
+    ;;
+esac
+tag="v$next"
+git rev-parse -q --verify "refs/tags/$tag" >/dev/null && die "$tag already exists"
+
+# --- staging: the image tag, and nothing else ------------------------------------------------
+if [ "$mode" = staging ]; then
+  head="$(git rev-parse HEAD)"
+  already="$(git tag --points-at "$head" | grep -E -- '-stg\.[0-9]+$' | head -n 1 || true)"
+  if [ -n "$already" ]; then
+    info "$(git rev-parse --short HEAD) is already tagged $already: its image is pre-release-$already"
+    exit 0
+  fi
+  n=0
+  while git rev-parse -q --verify "refs/tags/$tag-stg.$n" >/dev/null; do n=$((n + 1)); done
+  stg_tag="$tag-stg.$n"
+
+  # The tip must be green: the pull requests waited for their checks, but the tip is what
+  # they make TOGETHER. CircleCI tests the tag again before it builds the image.
+  checks="$(gh api "repos/$REPO_SLUG/commits/$head/check-runs?per_page=100" \
+    --jq '.check_runs[] | "\(.status) \(.conclusion // "-") \(.name)"')" ||
+    die "could not read the checks of $(git rev-parse --short HEAD)"
+  # Commit statuses too (CircleCI reports through them), mapped onto the same words.
+  statuses="$(gh api "repos/$REPO_SLUG/commits/$head/status" \
+    --jq '.statuses[] | (if .state == "pending" then "queued -" elif .state == "success" then "completed success" else "completed \(.state)" end) + " \(.context)"')" ||
+    die "could not read the statuses of $(git rev-parse --short HEAD)"
+  checks="$(printf '%s\n%s\n' "$checks" "$statuses" | grep -v '^$' || true)"
+  [ -n "$checks" ] || die "$(git rev-parse --short HEAD) has no checks yet: wait for CI on $branch, then run this again"
+  pending="$(printf '%s\n' "$checks" | awk '$1 != "completed" { $1 = ""; $2 = ""; sub(/^  /, ""); print "    " $0 }')"
+  failed="$(printf '%s\n' "$checks" | awk '$1 == "completed" && $2 != "success" && $2 != "skipped" && $2 != "neutral" { n = $2; $1 = ""; $2 = ""; sub(/^  /, ""); print "    " $0 " (" n ")" }')"
+  [ -z "$failed" ] || die "checks not green on $(git rev-parse --short HEAD):
+$failed"
+  [ -z "$pending" ] || die "checks still running on $(git rev-parse --short HEAD): wait for them, then run this again
+$pending"
+
+  echo
+  info "staging image of $branch @ $(git rev-parse --short HEAD)"
+  echo "  version: $next (latest release: ${last_tag:-none})"
+  echo "  tag:     $stg_tag"
+  echo "  image:   pre-release-$stg_tag"
+  echo
+  printf '%s' "$changes"
+  if [ "$dry_run" = 1 ]; then
+    echo
+    info "dry run: nothing tagged"
+    exit 0
+  fi
+  git tag -a "$stg_tag" -m "Staging image of $branch, $next computed from:" -m "$changes" "$head"
+  git push --quiet origin "refs/tags/$stg_tag" || {
+    git tag -d "$stg_tag" >/dev/null
+    die "git push of $stg_tag failed"
+  }
+  info "pushed $stg_tag: CircleCI tests it and builds pre-release-$stg_tag; then point staging at that image."
+  exit 0
+fi
+
+current_version="$(read_version)"
+
+# --- notes and body -----------------------------------------------------------------------
+notes=""
+i=0
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  i=$((i + 1))
+  refs="$(printf '%s' "$hint_hits" | awk -F'\t' -v i="$i" '$1 == i { print $2 }' | sort -u | paste -sd ' ' -)"
+  [ -z "$refs" ] || notes="$notes- [ ] ${line#* :: } ($refs)
+"
+done <<EOF
+$DEPLOY_HINTS
+EOF
+[ -z "$sql_prs" ] || notes="$notes- [ ] SQL in the description of$sql_prs: apply it where it says.
+"
+[ -z "$direct" ] || notes="$notes- [ ] Commits pushed without a pull request are in this release: check them by hand.
+"
+[ -n "$notes" ] || notes="- Nothing detected: the skill, its references and its evals are unchanged. Check the list above anyway.
+"
+
+if [ "$count" = 1 ]; then
+  pr_title="Release $tag: $first_title"
+else
+  pr_title="Release $tag: $first_title and $((count - 1)) more"
+fi
+
+pr_body="Brings \`$branch\` into \`main\` as **$tag** of the $SERVICE_LABEL. On merge, \`.github/workflows/release.yml\` tags the merge commit \`$tag\`, creates the GitHub release from the notes below and posts to Slack. Nothing is published to a registry and nothing is deployed: agents install the skill from \`main\`, so the merge is what reaches them.
+
+Version: $version_line
+<!-- release-notes:start -->
+## Changes
+
+$changes
+## Notes
+
+$notes<!-- release-notes:end -->
+
+Needs, before the merge, the approval of a reviewer who neither opened this pull request nor wrote any of its changes (commits, co-authored commits, merged pull requests): without it the workflow creates no tag, no GitHub release and no Slack message. Merge it with **Create a merge commit**, never \"Squash and merge\" or \"Rebase and merge\": the next release tells what is already released by that merge commit. Keep \`$branch\` (do not press \"Delete branch\"). Written by \`bin/release-prepare\`; re-run it after every merge into \`$branch\`, or edit the notes here."
+
+existing="$(gh pr list --repo "$REPO_SLUG" --base main --head "$branch" --state open --json number --jq '.[0].number // empty')"
+
+# The block above is a list of pull request titles: what the release IS has to be said by
+# its author, in a summary at the top of the description, above the block. Every run keeps
+# that summary and rewrites only the block, between <!-- release:start --> and
+# <!-- release:end -->. A description written before those markers keeps what stands above
+# its "Brings `" line. --summary=FILE gives the summary of a pull request not opened yet,
+# or replaces the one there. Nothing but comments, a rule and blank lines, or the
+# placeholder these pull requests used to be opened with, is no summary: a real run refuses
+# here, before it commits, pushes or edits anything; a dry run warns.
+kept=""
+if [ -n "$summary_file" ]; then
+  [ -r "$summary_file" ] || die "--summary: cannot read $summary_file"
+  kept="$(cat "$summary_file")"
+elif [ -n "$existing" ]; then
+  current_body="$(gh pr view "$existing" --repo "$REPO_SLUG" --json body --jq .body)" ||
+    die "could not read the description of #$existing"
+  if printf '%s\n' "$current_body" | grep -qF '<!-- release:start -->'; then
+    kept="$(printf '%s\n' "$current_body" | awk '/<!-- release:start -->/ { exit } { print }')"
+  else
+    kept="$(printf '%s\n' "$current_body" | awk '/^Brings `/ { exit } { print }')"
+  fi
+fi
+summary="$(printf '%s\n' "$kept" | sed -e 's/<!--[^>]*-->//g' -e '/^-\{3,\}[[:space:]]*$/d' | tr -d '[:space:]')"
+if [ -z "$summary" ] || [ "$summary" = "Filledinbybin/release-prepare." ]; then
+  if [ -n "$summary_file" ]; then
+    no_summary="$summary_file holds no summary: write in it a few lines saying what this release brings (what is new, what does not change)"
+  elif [ -n "$existing" ]; then
+    no_summary="pull request #$existing has no summary: write, at the top of its description, a few lines saying what this release brings (what is new, what does not change)"
+  else
+    no_summary="the release pull request is not open yet, so it has no summary: write a few lines saying what this release brings (what is new, what does not change) in a file and pass --summary=FILE"
+  fi
+  if [ "$dry_run" = 1 ]; then
+    warn "$no_summary; a real run refuses without it"
+  else
+    die "$no_summary, then run this again (--dry-run lists what it releases)"
+  fi
+fi
+[ -z "$kept" ] || pr_body="${kept}
+
+<!-- release:start -->
+${pr_body}
+<!-- release:end -->"
+
+if [ "$dry_run" = 1 ]; then
+  echo
+  info "dry run: nothing written"
+  echo "  version: ${current_version:-none} -> $next ($VERSION_FILES)"
+  if [ "$current_version" != "$next" ]; then echo "  commit:  chore(release): $tag, pushed to $branch"; fi
+  if [ -n "$existing" ]; then echo "  refresh: #$existing"; else echo "  open:    $branch -> main"; fi
+  echo "  title:   $pr_title"
+  echo
+  echo "----- body -----"
+  printf '%s\n' "$pr_body"
+  echo "----------------"
+  exit 0
+fi
+
+# --- the version commit -------------------------------------------------------------------
+if [ "$current_version" != "$next" ]; then
+  start_head="$(git rev-parse HEAD)"
+  pushed=0
+  on_exit() {
+    local status=$?
+    if [ "$status" != 0 ] && [ "$pushed" = 0 ]; then
+      warn "stopped before the push: $branch put back as it was"
+      git reset --quiet --hard "$start_head" >/dev/null 2>&1 || true
+    fi
+    exit "$status"
+  }
+  trap on_exit EXIT
+  info "setting the version to $next on $branch"
+  write_version "$current_version" "$next"
+  [ "$(read_version)" = "$next" ] || die "$VERSION_FILES still reads $(read_version) after the change"
+  unexpected=""
+  for f in $(git status --porcelain --untracked-files=all | awk '{ print $NF }'); do
+    case " $VERSION_FILES " in *" $f "*) ;; *) unexpected="$unexpected $f" ;; esac
+  done
+  [ -z "$unexpected" ] || die "files outside the version changed:$unexpected"
+  # shellcheck disable=SC2086 # VERSION_FILES is a word list on purpose
+  git add -- $VERSION_FILES
+  git commit --quiet -m "chore(release): $tag" -m "Set by bin/release-prepare. Merging $branch into main releases $tag."
+  git push --quiet origin "HEAD:refs/heads/$branch"
+  pushed=1
+  trap - EXIT
+else
+  info "$branch already carries $next"
+fi
+
+# --- the pull request ---------------------------------------------------------------------
+body_file="$(mktemp "${TMPDIR:-/tmp}/release-body.XXXXXX")"
+trap 'rm -f "$body_file"' EXIT
+printf '%s\n' "$pr_body" >"$body_file"
+
+if [ -n "$existing" ]; then
+  gh pr edit "$existing" --repo "$REPO_SLUG" --title "$pr_title" --body-file "$body_file" >/dev/null ||
+    die "gh pr edit failed: update #$existing by hand"
+  url="$(gh pr view "$existing" --repo "$REPO_SLUG" --json url --jq .url)"
+  info "refreshed the release pull request #$existing ($tag)"
+else
+  url="$(gh pr create --repo "$REPO_SLUG" --base main --head "$branch" --title "$pr_title" --body-file "$body_file")" ||
+    die "gh pr create failed: open the pull request $branch -> main by hand"
+  info "opened the release pull request ($tag)"
+fi
+info "get it approved by a reviewer who neither opened it nor wrote any of its changes, then merge it with a merge commit (keep $branch): the release workflow tags $tag, creates the GitHub release and posts to Slack."
+echo
+printf '    %s\n' "$url"
