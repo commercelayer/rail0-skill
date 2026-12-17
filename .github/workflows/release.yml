@@ -1,0 +1,272 @@
+# Record a release of this service when its release pull request merges into main.
+#
+# Releasing is three steps:
+#   1. bin/release-prepare, on release/milestone, sets the next version (semver: VERSION, or
+#      package.json's "version") and opens or refreshes the ONE pull request
+#      release/milestone -> main, with the changes and the deploy notes in its body;
+#   2. a reviewer who neither opened it nor wrote any of its changes approves it, and it is
+#      merged with a merge commit (keep release/milestone);
+#   3. this workflow, on that push to main: plan -> approval (that reviewer approved the
+#      release pull request) -> tag vX.Y.Z + GitHub release (notes
+#      from the pull request body) -> Slack.
+#
+# Nothing is published and nothing is deployed: a service has no registry. On Fly,
+# deploying stays fly/deploy; the AWS pipeline (CircleCI -> ECR -> ArgoCD) builds its
+# images from the vX.Y.Z tag this workflow creates.
+#
+# A push to main is a release only when it is the merge commit of a merged pull request
+# whose head is release/milestone (never release/staging, which is not released); anything else is a no-op (plan stops). The tag is
+# v + the version the merge commit carries, which must be new and greater than the
+# latest v* tag (bin/release-prepare sets it on the milestone). "Run workflow"
+# (workflow_dispatch, main only) resumes a release that stopped halfway: give it the merge
+# commit, or leave it empty for the head of main.
+#
+# Shared, byte for byte, by rail0-gateway, rail0-indexer and rail0-admin.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Merge commit of the release pull request on main (empty: the head of main)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# One release at a time, never cancelled halfway.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      commit: ${{ steps.plan.outputs.commit }}
+      pr: ${{ steps.plan.outputs.pr }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::releases run from main only (got ${GITHUB_REF})"
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # history and tags
+
+      - name: What to release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse --verify "${INPUT_COMMIT:-$GITHUB_SHA}^{commit}")"
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::$commit is not on main"
+            exit 1
+          fi
+
+          # The release pull request this commit is the merge of: merged into main, from a
+          # release/milestone, and with THIS commit as its merge commit (a commit that
+          # merely belongs to such a pull request does not count).
+          pr="$(COMMIT="$commit" gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main" and .head.ref == "release/milestone" and .merge_commit_sha == env.COMMIT)][0].number // empty')"
+          if [ -z "$pr" ]; then
+            echo "::notice::$commit is not the merge of a release/milestone release pull request: nothing to release"
+            echo "release=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # A release pull request is merged with a merge commit: bin/release-prepare
+          # tells what is already released by it. A squash or a rebase is still released
+          # here (the code is on main either way), and said loudly, because the milestone
+          # must be repaired before the next bin/release-prepare, which refuses to run
+          # until it is.
+          if [ "$(git rev-list --parents -n 1 "$commit" | wc -w)" -lt 3 ]; then
+            echo "::warning::#$pr was not merged with a merge commit (squash or rebase): recreate or rebase its milestone branch on main before the next bin/release-prepare"
+            echo "- WARNING: #$pr was squashed or rebased. Repair the milestone branch before the next release." >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+          # The version the merge commit carries: VERSION, else package.json's "version".
+          version_at() {
+            if git cat-file -e "$1:VERSION" 2>/dev/null; then
+              git show "$1:VERSION" | tr -d ' \n'
+            else
+              git show "$1:package.json" 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true
+            fi
+          }
+          version="$(version_at "$commit")"
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::the version at $commit is '$version', not X.Y.Z: run bin/release-prepare on the milestone"
+            exit 1
+          fi
+          tag="v$version"
+
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            # Resume, when the tag is already on this commit; otherwise the milestone was
+            # merged without a new version.
+            tag_commit="$(git rev-list -n 1 "$tag")"
+            if [ "$tag_commit" != "$commit" ]; then
+              echo "::error::$tag is already on $tag_commit: this merge carries no new version (run bin/release-prepare on the milestone before merging it)"
+              exit 1
+            fi
+          else
+            latest="$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+            if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "$version" | sort -V | tail -n 1)" != "$version" ]; then
+              echo "::error::$version is older than the latest tag $latest"
+              exit 1
+            fi
+          fi
+
+          release=true
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::GitHub release $tag already exists: nothing to do"
+            release=false
+          fi
+
+          {
+            echo "release=$release"
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "pr=$pr"
+          } >>"$GITHUB_OUTPUT"
+          {
+            echo "### Release $tag"
+            echo "- commit: \`$commit\`"
+            echo "- release pull request: #$pr"
+            echo "- GitHub release to create: $release"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  # No release without a second person. The release pull request must have been approved,
+  # on its final commit and before it was merged, by a reviewer who did NOT take part in
+  # it: not whoever opened it, nor anyone who wrote one of its changes. The rule, who
+  # counts as having taken part included, is .github/release-approval-check, which
+  # release-approval.yml also runs before the merge, so the two cannot disagree. main is
+  # not protected on this repo, so nothing else asks for a review: this job is the check
+  # that cannot be skipped, also on a "Run workflow" resume. Bots never count.
+  approval:
+    name: Approved by a reviewer who did not take part
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          sparse-checkout: .github
+      - name: Release pull request approved by someone who neither opened it nor wrote its changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.plan.outputs.pr }}
+        run: |
+          set -euo pipefail
+          if ! answer="$(.github/release-approval-check "$PR")"; then
+            echo "::error::release pull request #$PR cannot be checked: $(sed -n 's/^error=//p' <<<"$answer"): no tag, no GitHub release, no Slack message"
+            exit 1
+          fi
+          field() { sed -n "s/^$1=//p" <<<"$answer"; }
+          author="$(field author)"; contributors="$(field contributors)"; approvers="$(field approvers)"
+          if [ -z "$approvers" ]; then
+            echo "::error::release pull request #$PR has no approval, on its final commit, from a reviewer who did not take part in it (opened by $author; changes by: $contributors): no tag, no GitHub release, no Slack message"
+            exit 1
+          fi
+          echo "::notice::#$PR by $author, changes by $contributors, approved by $approvers"
+          echo "- approved: #$PR (opened by $author, changes by $contributors) by $approvers" >>"$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Tag and GitHub release
+    needs: [plan, approval]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the tag and the GitHub release
+      pull-requests: read # the notes, from the release pull request's body
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      PR: ${{ needs.plan.outputs.pr }}
+    steps:
+      - name: Release notes from the release pull request
+        run: |
+          set -euo pipefail
+          gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json body --jq .body >"$RUNNER_TEMP/pr-body.md"
+          awk '/<!-- release-notes:end -->/ { inside = 0 } inside { print } /<!-- release-notes:start -->/ { inside = 1 }' \
+            "$RUNNER_TEMP/pr-body.md" >"$RUNNER_TEMP/notes.md"
+          [ -s "$RUNNER_TEMP/notes.md" ] || cp "$RUNNER_TEMP/pr-body.md" "$RUNNER_TEMP/notes.md"
+          printf '\nRelease pull request: #%s\n' "$PR" >>"$RUNNER_TEMP/notes.md"
+
+      # `gh release create --target` creates the tag on the merge commit and the release
+      # in one call.
+      - name: Tag and GitHub release
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
+            --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+
+  announce:
+    name: Slack message
+    needs: [plan, release]
+    if: needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      # The channel: swap the secret here (one place) to post somewhere else.
+      SLACK_WEBHOOK_URL: ${{ secrets.PIPELINE_SLACK_CHANNEL_WEBHOOK_URL }}
+      # One icon and one name per service, like the SDKs (:package: :gear: :ruby:) and the
+      # CLI (:keyboard:).
+      SERVICE_ICON: ${{ github.event.repository.name == 'rail0-gateway' && ':rail0:' || github.event.repository.name == 'rail0-indexer' && ':chains:' || github.event.repository.name == 'rail0-admin' && ':desktop_computer:' || ':rocket:' }}
+      SERVICE_NAME: ${{ github.event.repository.name == 'rail0-gateway' && 'rail0 gateway' || github.event.repository.name == 'rail0-indexer' && 'rail0 indexer' || github.event.repository.name == 'rail0-admin' && 'rail0 admin console' || github.event.repository.name }}
+    steps:
+      - name: No Slack webhook
+        if: env.SLACK_WEBHOOK_URL == ''
+        run: echo "::warning::the Slack webhook secret is not available to this repository; no message posted"
+
+      - name: Post to a Slack channel
+        if: env.SLACK_WEBHOOK_URL != ''
+        uses: slackapi/slack-github-action@v4
+        with:
+          webhook-type: incoming-webhook
+          payload: |
+            {
+            "text": "New release for ${{ env.SERVICE_NAME }} (${{ needs.plan.outputs.tag }})",
+            "blocks": [
+              {
+              "type": "section",
+              "text": {
+                "type": "mrkdwn",
+                "text": "${{ env.SERVICE_ICON }} New release for <${{ github.server_url }}/${{ github.repository }}|${{ env.SERVICE_NAME }}>, merged into main and not deployed yet\n*<${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.plan.outputs.tag }}|release notes>*"
+              }
+              },
+              {
+              "type": "section",
+              "fields": [
+                { "type": "mrkdwn", "text": "*Project:*\n<${{ github.server_url }}/${{ github.repository }}|${{ github.event.repository.name }}>" },
+                { "type": "mrkdwn", "text": "*Version:*\n${{ needs.plan.outputs.tag }}" }
+              ]
+              },
+              {
+              "type": "context",
+              "elements": [
+                { "type": "image", "image_url": "${{ github.event.sender.avatar_url }}", "alt_text": "${{ github.event.sender.login }}" },
+                { "type": "mrkdwn", "text": "triggered by *${{ github.event.sender.login }}*" }
+              ]
+              }
+            ]
+            }

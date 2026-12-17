@@ -80,6 +80,17 @@ request `release/milestone` -> `main` brings them in: it needs an approving revi
 is merged with a merge commit, keeping `release/milestone`. The skill is not published as
 a package: what is on `main` is what agents install.
 
+A release takes three steps, as in the rail0 gateway, indexer and admin:
+
+1. `bin/release-prepare` on `release/milestone` computes the next version from the merged
+   pull requests (a breaking change gives major, `feat` gives minor, anything else gives
+   patch; the first release takes an explicit `X.Y.Z`). It commits the version in
+   `VERSION` and opens or refreshes the release pull request below its author's summary.
+2. A reviewer who neither opened it nor wrote any of its changes approves it. The
+   `release / third-party approval` status says whether that approval is there.
+3. When it is merged, `.github/workflows/release.yml` tags the merge commit `vX.Y.Z`,
+   creates the GitHub release from the notes and posts to Slack.
+
 ## Security
 
 Private keys stay local. The CLI signs locally and sends only **signatures and

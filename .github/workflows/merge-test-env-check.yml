@@ -3,6 +3,7 @@ on:
   pull_request:
     branches:
       - main
+      - release/milestone
 jobs:
   test:
     uses: commercelayer/.github/.github/workflows/list-licenses.yml@main
