@@ -1,0 +1,79 @@
+# Says on the release pull request, BEFORE it is merged, whether it has the approval the
+# release needs.
+#
+# .github/workflows/release.yml asks for it after the merge: a release pull request
+# (release/milestone -> main) merged without the approval, on its final commit, of a reviewer
+# who neither opened it nor wrote any of its changes gets no tag, no GitHub release and
+# no Slack message. By then main already carries the code. This workflow puts the same
+# answer where the merge button is, as one commit status on the pull request's last
+# commit, "release / third-party approval": red until such a reviewer approves that
+# commit, green once they do, red again when a new commit arrives or the approval is
+# dismissed.
+#
+# A commit status and not this job's own result, on purpose: the pull request and the
+# review are two events, each with its own run, and two runs of one job show as two
+# checks that can disagree. A status has one name, and the latest answer replaces the
+# earlier one. So the job itself always passes: read the status.
+#
+# It informs, it does not block: main is not protected here. release.yml stays the check
+# that cannot be skipped. The rule is the same one: both run .github/release-approval-check.
+#
+# Shared, byte for byte, by rail0-gateway, rail0-indexer and rail0-admin.
+name: release approval
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions:
+  contents: read
+
+# The latest event of a pull request is the one whose answer stands.
+concurrency:
+  group: release-approval-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  status:
+    name: Release approval status
+    if: github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.ref == 'release/milestone'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # the checkout of .github/release-approval-check (a job-level block drops the default)
+      pull-requests: read
+      statuses: write # the one commit status this workflow sets
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+      - name: Approved by someone who neither opened it nor wrote its changes, on its last commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          head="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)"
+          if ! answer="$(.github/release-approval-check "$PR")"; then
+            state=failure
+            description="Cannot be checked: $(sed -n 's/^error=//p' <<<"$answer")"
+          else
+            field() { sed -n "s/^$1=//p" <<<"$answer"; }
+            head="$(field head)"; author="$(field author)"; approvers="$(field approvers)"
+            if [ -z "$approvers" ]; then
+              state=failure
+              description="Not approved on its last commit by a reviewer who neither opened it ($author) nor wrote its changes"
+            else
+              state=success
+              description="Approved by $approvers (opened by $author)"
+            fi
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$head" \
+            -f state="$state" \
+            -f context="release / third-party approval" \
+            -f description="${description:0:140}" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$PR" >/dev/null
+          echo "::notice::#$PR at ${head:0:7}: $description"
+          echo "- #$PR at \`${head:0:7}\`: $description" >>"$GITHUB_STEP_SUMMARY"
