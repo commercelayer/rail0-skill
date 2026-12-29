@@ -46,7 +46,7 @@ jobs:
       pull-requests: read
       statuses: write # the one commit status this workflow sets
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: .github
       - name: Approved by someone who neither opened it nor wrote its changes, on its last commit
