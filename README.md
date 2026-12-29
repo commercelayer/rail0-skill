@@ -90,7 +90,8 @@ A release takes three steps, as in the rail0 gateway, indexer and admin:
    `release / third-party approval` status says whether that approval is there.
    The `New release version` check ([`.github/workflows/release-version.yml`](.github/workflows/release-version.yml)) fails until the
    pull request sets a version greater than the latest `vX.Y.Z` tag (any but `0.0.0`
-   before the first release).
+   before the first release). A draft is not checked: the check runs when the pull
+   request is marked ready.
 3. When it is merged, `.github/workflows/release.yml` tags the merge commit `vX.Y.Z`,
    creates the GitHub release from the notes and posts to Slack.
 
