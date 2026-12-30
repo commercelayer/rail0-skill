@@ -34,7 +34,7 @@ Then just ask your agent to make or manage a rail0 payment.
 ## Quickstart — what the agent runs
 
 ```sh
-export RAIL0_BASE_URL=https://your-gateway   # omit for the default, https://api.rail0.xyz
+export RAIL0_BASE_URL=https://api.stg.rail0.xyz   # the test gateway, on Arc Testnet
 rail0 auth login -p @payee          # a session for reads; signing commands sign in themselves
 
 # Authorize 10 USDC into escrow, then capture it. -w waits for each on-chain step;
@@ -44,6 +44,11 @@ PID=$(rail0 payments create -F <payer> -T <payee> -t USDC -a 10.00 -c 5042002 \
 rail0 payments authorize "$PID" -p @payee -w
 rail0 payments capture   "$PID" -a 10.00 -p @payee --yes -w
 ```
+
+The default gateway is production, `https://api.rail0.xyz`, on Arc mainnet. It is **not open
+yet**: its address does not answer. Until then use the test gateway above, with test funds only
+(test USDC, which also pays the network fees, comes from
+[Circle's faucet](https://faucet.circle.com)).
 
 ## Lifecycle at a glance
 
